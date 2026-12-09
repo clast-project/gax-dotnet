@@ -78,4 +78,5 @@ jobs:
         working-directory: gax-dotnet
         run: |
           dotnet test Google.Api.Gax.Tests/Google.Api.Gax.Tests.csproj -c Release
+          dotnet test Google.Api.Gax.Rest.Tests/Google.Api.Gax.Rest.Tests.csproj -c Release
           dotnet test Google.Api.Gax.Grpc.Tests/Google.Api.Gax.Grpc.Tests.csproj -c Release
