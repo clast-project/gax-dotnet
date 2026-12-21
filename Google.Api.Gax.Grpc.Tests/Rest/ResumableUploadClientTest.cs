@@ -202,15 +202,228 @@ public class ResumableUploadClientTest
         Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
     }
 
+    [Fact]
+    public async Task StartAsync_ValidSameOriginAndPlaintextLoopbackAlias_Succeed()
+    {
+        using var httpsScope = CreateClientScope("https://origin-a.example/", ChannelCredentials.SecureSsl);
+        httpsScope.Handler.ResponseHeaders.Add(ResumableUploadClient.UploadUrlHeaderName, "https://origin-a.example/upload?upload_id=private123");
+        httpsScope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue);
+
+        var httpsResponse = await httpsScope.Client.StartAsync(new SimpleRequest { Name = "test" }).ResponseAsync;
+        Assert.Equal(new Uri("https://origin-a.example/upload?upload_id=private123"), httpsResponse.UploadUri);
+
+        using var semicolonScope = CreateClientScope("https://origin-a.example/", ChannelCredentials.SecureSsl);
+        semicolonScope.Handler.ResponseHeaders.Add(ResumableUploadClient.UploadUrlHeaderName, "https://origin-a.example/upload;v=2?a=1;b=2");
+        semicolonScope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue);
+
+        var semicolonResponse = await semicolonScope.Client.StartAsync(new SimpleRequest { Name = "test" }).ResponseAsync;
+        Assert.Equal(new Uri("https://origin-a.example/upload;v=2?a=1;b=2"), semicolonResponse.UploadUri);
+
+        using var httpScope = CreateClientScope("http://localhost:8080/", ChannelCredentials.Insecure);
+        httpScope.Handler.ResponseHeaders.Add(ResumableUploadClient.UploadUrlHeaderName, "http://127.0.0.1:8080/upload?id=session-1");
+        httpScope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue);
+
+        var httpResponse = await httpScope.Client.StartAsync(new SimpleRequest { Name = "test" }).ResponseAsync;
+        Assert.Equal(new Uri("http://127.0.0.1:8080/upload?id=session-1"), httpResponse.UploadUri);
+
+        using var httpsLoopbackScope = CreateClientScope("https://localhost:8443/", ChannelCredentials.SecureSsl);
+        httpsLoopbackScope.Handler.ResponseHeaders.Add(ResumableUploadClient.UploadUrlHeaderName, "https://127.0.0.1:8443/upload?id=session-1");
+        httpsLoopbackScope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            httpsLoopbackScope.Client.StartAsync(new SimpleRequest { Name = "test" }).ResponseAsync);
+        Assert.DoesNotContain("session-1", ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("/upload", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StartAsync_MissingUploadUrlHeader_ThrowsInvalidOperationException()
+    {
+        using var scope = CreateClientScope("https://origin-a.example/", ChannelCredentials.SecureSsl);
+        scope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scope.Client.StartAsync(new SimpleRequest { Name = "test" }).ResponseAsync);
+    }
+
+    [Fact]
+    public void StartUploadResponse_FromResponseHeaders_DuplicateMetadataEntries_ThrowsRedactedInvalidOperationException()
+    {
+        var headers = new Metadata
+        {
+            { ResumableUploadClient.UploadUrlHeaderName, "https://origin-a.example/upload/one?upload_id=private123" },
+            { "x-goog-upload-url", "https://origin-a.example/upload/two?upload_id=private123" },
+            { ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue }
+        };
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            StartUploadResponse.FromResponseHeaders(headers, new Uri("https://origin-a.example/")));
+        Assert.DoesNotContain("private123", ex.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("/upload", ex.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("https://origin-b.example/upload/1?upload_id=private123", "https://origin-a.example/upload/2?upload_id=private123")]
+    [InlineData("https://origin-a.example", "https://origin-b.example")]
+    public async Task StartAsync_DuplicateCrossOriginOrPathlessHttpUploadUrlHeaders_ThrowsRedactedInvalidOperationException(
+        string firstUrl, string secondUrl)
+    {
+        using var scope = CreateClientScope("https://origin-a.example/", ChannelCredentials.SecureSsl);
+        scope.Handler.ExtraResponseHeaders.Add(new KeyValuePair<string, string>(ResumableUploadClient.UploadUrlHeaderName, firstUrl));
+        scope.Handler.ExtraResponseHeaders.Add(new KeyValuePair<string, string>("x-goog-upload-url", secondUrl));
+        scope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            scope.Client.StartAsync(new SimpleRequest { Name = "test" }).ResponseAsync);
+        string text = ex.ToString();
+        Assert.DoesNotContain("private123", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("/upload", text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("/upload/session-1")]
+    [InlineData("//origin-b.example/upload")]
+    [InlineData("ftp://origin-a.example/upload?upload_id=private123")]
+    [InlineData("https://user:pass@origin-a.example/upload?id=session-1")]
+    [InlineData("http://origin-a.example/upload?upload_id=private123")]
+    [InlineData("https://origin-b.example/upload?upload_id=private123")]
+    public async Task StartAsync_InvalidOrCrossOriginUploadUrl_ThrowsRedactedInvalidOperationException(string uploadUrl)
+    {
+        using var scope = CreateClientScope("https://origin-a.example/", ChannelCredentials.SecureSsl);
+        scope.Handler.ResponseHeaders.Add(ResumableUploadClient.UploadUrlHeaderName, uploadUrl);
+        scope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            scope.Client.StartAsync(new SimpleRequest { Name = "test" }).ResponseAsync);
+        string text = ex.ToString();
+        Assert.DoesNotContain("user:pass", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("session-1", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("private123", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("/upload", text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("https://origin-b.example/upload?upload_id=private123")]
+    public async Task StartAsync_ServiceUnavailableWithMissingOrInvalidUploadUrl_PreservesRpcException(string uploadUrl)
+    {
+        using var scope = CreateClientScope("https://origin-a.example/", ChannelCredentials.SecureSsl);
+        scope.Handler.StatusCode = HttpStatusCode.ServiceUnavailable;
+        if (uploadUrl is not null)
+        {
+            scope.Handler.ResponseHeaders.Add(ResumableUploadClient.UploadUrlHeaderName, uploadUrl);
+        }
+
+        var ex = await Assert.ThrowsAsync<RpcException>(() =>
+            scope.Client.StartAsync(new SimpleRequest { Name = "test" }).ResponseAsync);
+        Assert.Equal(StatusCode.Unavailable, ex.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("https://origin-b.example/upload?upload_id=private123")]
+    [InlineData("http://origin-a.example/upload?upload_id=private123")]
+    [InlineData("ftp://origin-a.example/upload?upload_id=private123")]
+    [InlineData("https://user:pass@origin-a.example/upload?id=session-1")]
+    public void StartedCommands_InvalidOrCrossOriginUri_ThrowSynchronouslyWithoutAuthOrHttp(string uploadUriString)
+    {
+        using var scope = CreateClientScope("https://origin-a.example/", ChannelCredentials.SecureSsl, trackAuth: true);
+        var uploadUri = new Uri(uploadUriString, UriKind.Absolute);
+        var chunk = new ResumableUploadChunk(new byte[16], bufferOffset: 0, count: 16, uploadOffset: 0);
+        var chunkRequest = new ResumableUploadRequest(uploadUri, chunk);
+        var controlRequest = new ResumableUploadRequest(uploadUri);
+
+        foreach (var ex in new[]
+        {
+            Assert.Throws<InvalidOperationException>(() => scope.Client.QueryOffsetAsync(controlRequest)),
+            Assert.Throws<InvalidOperationException>(() => scope.Client.UploadChunkAsync(chunkRequest)),
+            Assert.Throws<InvalidOperationException>(() => scope.Client.UploadFinalizeAsync(chunkRequest)),
+            Assert.Throws<InvalidOperationException>(() => scope.Client.FinalizeAsync(controlRequest))
+        })
+        {
+            string text = ex.ToString();
+            Assert.DoesNotContain("user:pass", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("session-1", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("private123", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("/upload", text, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(0, scope.AuthCallCount);
+        Assert.Equal(0, scope.Handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task StartedCommands_ValidSameOriginAndPlaintextLoopbackAlias_Succeed()
+    {
+        using var httpsScope = CreateClientScope("https://origin-a.example/", ChannelCredentials.SecureSsl);
+        httpsScope.Handler.ResponseHeaders.Add(ResumableUploadClient.SizeReceivedHeaderName, "16");
+        httpsScope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.FinalStatusValue);
+        httpsScope.Handler.ResponseBody = "{\"name\":\"ok\"}";
+
+        var httpsUri = new Uri("https://origin-a.example/upload?upload_id=private123");
+        var chunk = new ResumableUploadChunk(new byte[16], bufferOffset: 0, count: 16, uploadOffset: 0);
+        Assert.Equal(16, (await httpsScope.Client.QueryOffsetAsync(new ResumableUploadRequest(httpsUri)).ResponseAsync).CommittedOffset);
+        Assert.Equal(16, (await httpsScope.Client.UploadChunkAsync(new ResumableUploadRequest(httpsUri, chunk)).ResponseAsync).CommittedOffset);
+        Assert.True((await httpsScope.Client.UploadFinalizeAsync(new ResumableUploadRequest(httpsUri, chunk)).ResponseAsync).IsFinal);
+        Assert.True((await httpsScope.Client.FinalizeAsync(new ResumableUploadRequest(httpsUri)).ResponseAsync).IsFinal);
+
+        using var httpScope = CreateClientScope("http://localhost:8080/", ChannelCredentials.Insecure);
+        httpScope.Handler.ResponseHeaders.Add(ResumableUploadClient.SizeReceivedHeaderName, "16");
+        httpScope.Handler.ResponseHeaders.Add(ResumableUploadClient.StatusHeaderName, ResumableUploadClient.ActiveStatusValue);
+
+        var loopbackUri = new Uri("http://127.0.0.1:8080/upload?id=session-1");
+        var loopbackResponse = await httpScope.Client.QueryOffsetAsync(new ResumableUploadRequest(loopbackUri)).ResponseAsync;
+        Assert.Equal(16, loopbackResponse.CommittedOffset);
+    }
+
+    private static ClientScope CreateClientScope(string endpoint, ChannelCredentials credentials, bool trackAuth = false)
+    {
+        var descriptor = CreateResumableUploadMethodDescriptor();
+        var apiMetadata = new ApiMetadata("google.showcase.v1beta1", new[] { descriptor.File });
+        return new ClientScope(apiMetadata, endpoint, credentials, trackAuth);
+    }
+
+    private sealed class ClientScope : IDisposable
+    {
+        public FakeHttpMessageHandler Handler { get; }
+        public HttpClient HttpClient { get; }
+        public ResumableUploadClient<SimpleRequest, SimpleResponse> Client { get; }
+        public int AuthCallCount { get; private set; }
+
+        public ClientScope(ApiMetadata apiMetadata, string endpoint, ChannelCredentials credentials, bool trackAuth)
+        {
+            Handler = new FakeHttpMessageHandler();
+            HttpClient = new HttpClient(Handler, disposeHandler: false) { BaseAddress = new Uri(endpoint) };
+            var serviceCollection = RestServiceCollection.Create(apiMetadata);
+            var effectiveCredentials = trackAuth
+                ? ChannelCredentials.Create(credentials, CallCredentials.FromInterceptor((_, metadata) =>
+                {
+                    AuthCallCount++;
+                    metadata.Add("authorization", "Bearer interceptor-token");
+                    return Task.CompletedTask;
+                }))
+                : credentials;
+            var channel = new RestChannel(serviceCollection, endpoint, effectiveCredentials, GrpcChannelOptions.Empty, HttpClient);
+            Client = new ResumableUploadClient<SimpleRequest, SimpleResponse>((RestCallInvoker) channel.CreateCallInvoker(), s_originalMethod);
+        }
+
+        public void Dispose()
+        {
+            HttpClient.Dispose();
+            Handler.Dispose();
+        }
+    }
+
     private class FakeHttpMessageHandler : HttpMessageHandler
     {
         internal Dictionary<string, string> ResponseHeaders { get; } = new Dictionary<string, string>();
+        internal List<KeyValuePair<string, string>> ExtraResponseHeaders { get; } = new List<KeyValuePair<string, string>>();
         internal string ResponseBody { get; set; } = "";
         internal HttpStatusCode StatusCode { get; set; } = HttpStatusCode.OK;
         internal HttpRequestHeaders LastRequestHeaders { get; private set; }
+        internal int RequestCount { get; private set; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            RequestCount++;
             LastRequestHeaders = request.Headers;
             var response = new HttpResponseMessage(StatusCode)
             {
@@ -218,6 +431,10 @@ public class ResumableUploadClientTest
             };
 
             foreach (var kvp in ResponseHeaders)
+            {
+                response.Headers.TryAddWithoutValidation(kvp.Key, kvp.Value);
+            }
+            foreach (var kvp in ExtraResponseHeaders)
             {
                 response.Headers.TryAddWithoutValidation(kvp.Key, kvp.Value);
             }
