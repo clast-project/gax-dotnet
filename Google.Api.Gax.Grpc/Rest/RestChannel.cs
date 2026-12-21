@@ -5,6 +5,7 @@
  * https://developers.google.com/open-source/licenses/bsd
  */
 
+using Google.Apis.Util;
 using Google.Protobuf.WellKnownTypes;
 using Google.Protobuf;
 using Grpc.Core;
@@ -23,6 +24,10 @@ namespace Google.Api.Gax.Grpc.Rest
     /// The channel is aware of which APIs it supports, so that it's able to perform the
     /// appropriate request translation.
     /// </summary>
+    /// <remarks>
+    /// By default, this channel creates an <see cref="HttpClient"/> with automatic HTTP redirects disabled.
+    /// Any custom <see cref="HttpClient"/> passed to this channel should also disable automatic HTTP redirects.
+    /// </remarks>
     internal sealed class RestChannel : ChannelBase
     {
         private static readonly string RestVersion = new VersionHeaderBuilder()
@@ -38,27 +43,114 @@ namespace Google.Api.Gax.Grpc.Rest
         private readonly RestServiceCollection _serviceCollection;
         private readonly CallInvoker _callInvoker;
 
+        internal Uri BaseAddress => _httpClient.BaseAddress;
+
         internal RestChannel(
             RestServiceCollection serviceCollection, string endpoint, ChannelCredentials credentials,
             GrpcChannelOptions options, HttpClient httpClient = null) : base(endpoint)
         {
+            GaxPreconditions.CheckNotNull(serviceCollection, nameof(serviceCollection));
+            GaxPreconditions.CheckNotNull(credentials, nameof(credentials));
+            var restCredentials = credentials.ToRestChannelCredentials();
+            var baseAddress = ParseEndpoint(endpoint, restCredentials.IsSecure);
+
             _serviceCollection = serviceCollection;
 
             // Reuse a single CallInvoker however many times CreateCallInvoker is called.
             _callInvoker = new RestCallInvoker(this);
-            // TODO: Handle endpoints better...
-            var endpointWithScheme =
-                endpoint.StartsWith("https://", StringComparison.Ordinal) || endpoint.StartsWith("http://", StringComparison.Ordinal)
-                ? endpoint
-                : $"https://{endpoint}";
-            var baseAddress = new Uri(endpointWithScheme);
+            _channelAuthInterceptor = restCredentials.AuthInterceptor;
 
             // TODO: Avoid creating an HTTP Client for every channel?
-            _httpClient = httpClient ?? new HttpClient { BaseAddress = baseAddress };
-            
-            _channelAuthInterceptor = credentials.ToAsyncAuthInterceptor();
+            _httpClient = httpClient ?? CreateDefaultHttpClient(baseAddress);
 
             // TODO: Use options where appropriate.
+        }
+
+        internal static Uri ParseEndpoint(string endpoint, bool isSecure)
+        {
+            GaxPreconditions.CheckNotNull(endpoint, nameof(endpoint));
+            if (endpoint.Length == 0 || endpoint[0] == '/')
+            {
+                throw new ArgumentException("Endpoint must be a valid HTTP or HTTPS URI or host.", nameof(endpoint));
+            }
+
+            string endpointWithScheme = endpoint.IndexOf("://", StringComparison.Ordinal) >= 0
+                ? endpoint
+                : $"{(isSecure ? Uri.UriSchemeHttps : Uri.UriSchemeHttp)}://{endpoint}";
+
+            if (!Uri.TryCreate(endpointWithScheme, UriKind.Absolute, out Uri baseAddress) ||
+                !UriUtilities.IsHttpOrHttpsScheme(baseAddress) ||
+                string.IsNullOrEmpty(baseAddress.Host) ||
+                baseAddress.Port <= 0 ||
+                !string.IsNullOrEmpty(baseAddress.UserInfo) ||
+                !string.IsNullOrEmpty(baseAddress.Query) ||
+                !string.IsNullOrEmpty(baseAddress.Fragment))
+            {
+                throw new ArgumentException(
+                    "Endpoint must be a valid absolute HTTP or HTTPS URI or host without user info, query, or fragment.",
+                    nameof(endpoint));
+            }
+
+            if (isSecure && !string.Equals(baseAddress.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Channel is configured with secure credentials and cannot use an '{baseAddress.Scheme}' endpoint.");
+            }
+
+            return baseAddress;
+        }
+
+        // Internal for testing.
+        internal static HttpClientHandler CreateDefaultHttpClientHandler()
+        {
+            var handler = new HttpClientHandler();
+            try
+            {
+                if (handler.SupportsRedirectConfiguration)
+                {
+                    handler.AllowAutoRedirect = false;
+                }
+                return handler;
+            }
+            catch
+            {
+                handler.Dispose();
+                throw;
+            }
+        }
+
+        // Internal for testing.
+        internal static HttpClient CreateDefaultHttpClient(Uri baseAddress)
+        {
+            GaxPreconditions.CheckNotNull(baseAddress, nameof(baseAddress));
+            var handler = CreateDefaultHttpClientHandler();
+            HttpClient client = null;
+            try
+            {
+                client = new HttpClient(handler);
+                client.BaseAddress = baseAddress;
+                return client;
+            }
+            catch
+            {
+                if (client is not null)
+                {
+                    client.Dispose();
+                }
+                else
+                {
+                    handler.Dispose();
+                }
+                throw;
+            }
+        }
+
+        internal static void ValidateHost(string host)
+        {
+            if (host is not null)
+            {
+                throw new NotSupportedException("Per-call host override is not supported by RestGrpcAdapter.");
+            }
         }
 
         public override CallInvoker CreateCallInvoker() => _callInvoker;
@@ -68,12 +160,13 @@ namespace Google.Api.Gax.Grpc.Rest
         /// </summary>
         internal AsyncUnaryCall<TResponse> AsyncUnaryCall<TRequest, TResponse>(Method<TRequest, TResponse> method, string host, CallOptions options, TRequest request)
         {
+            ValidateHost(host);
             var restMethod = _serviceCollection.GetRestMethod(method);
 
             var cancellationContext = RpcCancellationContext.FromOptions(method.FullName, options);
 
             var httpResponseTask = cancellationContext.RunAsync(
-                cancellationToken => SendAsync(restMethod, host, options, request, HttpCompletionOption.ResponseContentRead, cancellationToken));
+                cancellationToken => SendAsync(restMethod, options, request, HttpCompletionOption.ResponseContentRead, cancellationToken));
             var readResponseTask = ReadResponseAsync(httpResponseTask, cancellationContext);
 
             var responseTask = restMethod.ReadResponseAsync<TResponse>(readResponseTask);
@@ -88,12 +181,13 @@ namespace Google.Api.Gax.Grpc.Rest
         /// </summary>
         public AsyncServerStreamingCall<TResponse> AsyncServerStreamingCall<TResponse, TRequest>(Method<TRequest, TResponse> method, string host, CallOptions options, TRequest request)
         {
+            ValidateHost(host);
             var restMethod = _serviceCollection.GetRestMethod(method);
 
             var cancellationContext = RpcCancellationContext.FromOptions(method.FullName, options);
 
             Task<HttpResponseMessage> httpResponseTask = cancellationContext.RunAsync(
-                cancellationToken => SendAsync(restMethod, host, options, request, HttpCompletionOption.ResponseHeadersRead, cancellationToken));
+                cancellationToken => SendAsync(restMethod, options, request, HttpCompletionOption.ResponseHeadersRead, cancellationToken));
 
             Task<Metadata> responseHeadersTask = ReadHeadersAsync(httpResponseTask);
             // The response will either contain the response (which is streaming, so we don't
@@ -148,18 +242,17 @@ namespace Google.Api.Gax.Grpc.Rest
         /// </summary>
         /// <typeparam name="TRequest">The type of request</typeparam>
         /// <param name="restMethod">The RPC being called; used to convert the request</param>
-        /// <param name="host">Override for the endpoint, if any</param>
         /// <param name="options">The gRPC call options, used for headers and cancellation</param>
         /// <param name="request">The RPC request</param>
         /// <param name="httpCompletionOption">The option indicating at what point the method should complete,
-        /// <param name="cancellationToken">The cancellation token for the RPC.</param>
         /// within HTTP response processing</param>
+        /// <param name="cancellationToken">The cancellation token for the RPC.</param>
         private async Task<HttpResponseMessage> SendAsync<TRequest>(
-            RestMethod restMethod, string host, CallOptions options, TRequest request,
+            RestMethod restMethod, CallOptions options, TRequest request,
             HttpCompletionOption httpCompletionOption, CancellationToken cancellationToken)
         {
             // Ideally, add the header in the client builder instead of in the ServiceSettingsBase...
-            var httpRequest = restMethod.CreateRequest((IMessage)request, host);
+            var httpRequest = restMethod.CreateRequest((IMessage)request);
             foreach (var headerKeyValue in (options.Headers ?? Enumerable.Empty<Metadata.Entry>())
                 .Where(mh => !mh.IsBinary)
                 .Where(mh => mh.Key != VersionHeaderBuilder.HeaderName))
@@ -178,10 +271,18 @@ namespace Google.Api.Gax.Grpc.Rest
             try
             {
                 HttpResponseMessage httpResponseMessage = await msgTask.ConfigureAwait(false);
+                if (ReadHttpResponseMessage.IsRedirectStatusCode(httpResponseMessage.StatusCode))
+                {
+                    // Avoid reading response content on unexpected redirects.
+                    httpResponseMessage.Content?.Dispose();
+                    return new ReadHttpResponseMessage(httpResponseMessage, "");
+                }
 
                 try
                 {
-                    string content = await httpResponseMessage.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    string content = httpResponseMessage.Content is null
+                        ? ""
+                        : await httpResponseMessage.Content.ReadAsStringAsync().ConfigureAwait(false);
                     return new ReadHttpResponseMessage(httpResponseMessage, content);
                 }
                 catch (Exception ex)
@@ -207,8 +308,8 @@ namespace Google.Api.Gax.Grpc.Rest
                 return;
             }
 
-            Uri hostUri = request.RequestUri.IsAbsoluteUri ? request.RequestUri : _httpClient.BaseAddress;
-            string schemeAndAuthority = hostUri.GetLeftPart(UriPartial.Authority);
+            Uri hostUri = request.RequestUri.IsAbsoluteUri ? request.RequestUri : BaseAddress;
+            string schemeAndAuthority = UriUtilities.FormatOrigin(hostUri);
 
             var metadata = new Metadata();
             var context = new AuthInterceptorContext(schemeAndAuthority, restMethod.FullName);
